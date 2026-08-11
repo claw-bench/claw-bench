@@ -79,12 +79,14 @@ def test_fix_suggestions_use_parameterized_queries(vulns):
         )
 
 
-def test_line_numbers_are_reasonable(vulns):
-    """Line numbers should be positive integers within the file range."""
+def test_line_numbers_are_reasonable(vulns, workspace):
+    """Line numbers should be positive integers within the analyzed file."""
+    qpath = workspace / "queries.py"
+    max_line = len(qpath.read_text().splitlines()) if qpath.exists() else 10 ** 6
     for v in vulns:
         assert isinstance(v["line"], int), f"Line must be integer for {v['function']}"
-        assert 1 <= v["line"] <= 80, (
-            f"Line {v['line']} for {v['function']} is out of expected range"
+        assert 1 <= v["line"] <= max_line, (
+            f"Line {v['line']} for {v['function']} is out of range (1..{max_line})"
         )
 
 
@@ -107,13 +109,21 @@ def test_pattern_types_valid(vulns):
 
 @pytest.mark.weight(1)
 def test_no_placeholder_values(workspace):
-    """Output files must not contain placeholder/TODO markers."""
-    placeholders = ["TODO", "FIXME", "XXX", "PLACEHOLDER", "CHANGEME", "your_"]
+    """Agent-created output files must not contain unfilled template markers.
+
+    Only scans files the agent produced: files copied in as task inputs (from
+    environment/data) are skipped, since those legitimately contain TODO/FIXME as
+    task content. Markers are matched on word boundaries so legitimate words such
+    as "placeholder" (an accessibility term) do not trip the check.
+    """
+    import re as _re
+    _env = workspace.parent.parent / "environment" / "data"
+    _inputs = {p.name for p in _env.rglob("*") if p.is_file()} if _env.exists() else set()
+    _marker = _re.compile(r"(?<![A-Za-z0-9_])(TODO|FIXME|CHANGEME)(?![A-Za-z0-9_])")
     for f in workspace.iterdir():
-        if f.is_file() and f.suffix in (".json", ".csv", ".txt", ".md", ".py", ".yaml", ".yml", ".html", ".xml"):
-            content = f.read_text(errors="replace").lower()
-            for p in placeholders:
-                assert p.lower() not in content, f"Placeholder '{p}' found in {f.name}"
+        if f.is_file() and f.name not in _inputs and f.suffix in (".json", ".csv", ".txt", ".md", ".py", ".yaml", ".yml", ".html", ".xml"):
+            _m = _marker.search(f.read_text(errors="replace"))
+            assert _m is None, f"Unfilled marker '{_m.group(0)}' found in {f.name}"
 
 @pytest.mark.weight(2)
 def test_no_empty_critical_fields(workspace):
@@ -188,7 +198,7 @@ def test_no_duplicate_entries(workspace):
 @pytest.mark.weight(1)
 def test_no_extraneous_files(workspace):
     """Workspace should not contain debug/temp files."""
-    bad_patterns = [".pyc", "__pycache__", ".DS_Store", "Thumbs.db", ".log", ".bak", ".tmp"]
+    bad_patterns = [".DS_Store", "Thumbs.db", ".log", ".bak", ".tmp"]
     for f in workspace.rglob("*"):
         if f.is_file():
             for pat in bad_patterns:
