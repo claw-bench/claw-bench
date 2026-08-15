@@ -6,7 +6,9 @@ from pathlib import Path
 from claw_bench.core.verifier import (
     VerificationResult,
     _parse_report,
+    _parse_report_weighted,
     _parse_stdout,
+    _verifier_env,
     verify_task,
 )
 
@@ -257,11 +259,11 @@ class TestVerifyTaskEdgeCases:
 
         result = verify_task(task_dir, workspace)
         assert result.passed is False
-        # Pytest outputs "1 failed, 2 passed in ..." on one line.
-        # The _parse_stdout parser uses line.split()[0] so it sees "1" for both
-        # " passed" and " failed" matches on that combined line → total=2.
-        assert result.checks_total == 2
-        assert result.checks_passed == 1
+        # With pytest-json-report installed (the declared dev dependency),
+        # verify_task uses the accurate JSON parser, which reports every test
+        # individually: 3 total, 2 passed.
+        assert result.checks_total == 3
+        assert result.checks_passed == 2
 
 
 class TestParseStdoutEdgeCases:
@@ -300,3 +302,111 @@ class TestParseReportUnlinkFailure:
             result = _parse_report(report, "")
         assert result.passed is True
         assert result.checks_total == 2
+
+
+class TestErrorOutcomeGate:
+    """A task whose tests ERROR (fixture/setup crashes) must NOT be marked passed.
+
+    Regression test: previously ``passed`` was ``failed == 0 and total > 0``,
+    which ignored pytest ``error`` outcomes. A verifier whose fixtures all
+    crashed produced ``failed=0`` and was stamped PASS at a low weighted score.
+    """
+
+    def test_parse_report_errors_block_pass(self, tmp_path):
+        report = tmp_path / "report.json"
+        report.write_text(
+            '{"summary": {"total": 3, "passed": 1, "failed": 0, "error": 2}, '
+            '"tests": [{"outcome": "passed", "nodeid": "t_a"}, '
+            '{"outcome": "error", "nodeid": "t_b"}, '
+            '{"outcome": "error", "nodeid": "t_c"}]}'
+        )
+        result = _parse_report(report, "")
+        assert result.passed is False  # errors present -> not passed
+
+    def test_parse_report_weighted_errors_block_pass(self, tmp_path):
+        report = tmp_path / "report.json"
+        report.write_text(
+            '{"summary": {"total": 3, "passed": 1, "failed": 0, "error": 2}, '
+            '"tests": [{"outcome": "passed", "nodeid": "t_a"}, '
+            '{"outcome": "error", "nodeid": "t_b"}, '
+            '{"outcome": "error", "nodeid": "t_c"}]}'
+        )
+        result = _parse_report_weighted(report, "")
+        assert result.passed is False
+        # errored tests earn no weight but still count in the denominator
+        assert result.weighted_score is not None
+        assert result.weighted_score < 1.0
+
+    def test_parse_stdout_errors_block_pass(self):
+        result = _parse_stdout("1 passed, 2 errors in 0.30s\n")
+        assert result.passed is False
+
+    def test_real_verifier_fixture_error_not_passed(self, tmp_path):
+        """End-to-end: a verifier whose fixture raises errors (not fails)."""
+        task_dir = tmp_path / "domain" / "test-task"
+        verifier_dir = task_dir / "verifier"
+        verifier_dir.mkdir(parents=True)
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+
+        (tmp_path / "conftest.py").write_text(
+            "import pytest\n"
+            "def pytest_addoption(parser):\n"
+            "    parser.addoption('--workspace', default='.')\n"
+        )
+        # Fixture raises at setup -> tests ERROR, not FAIL
+        (verifier_dir / "test_output.py").write_text(
+            "import pytest\n"
+            "@pytest.fixture\n"
+            "def broken():\n"
+            "    raise RuntimeError('setup boom')\n"
+            "def test_needs_fixture(broken):\n"
+            "    assert True\n"
+        )
+        result = verify_task(task_dir, workspace)
+        assert result.passed is False
+
+
+class TestVerifierEnvInjection:
+    """The verifier subprocess must export WORKSPACE / CLAW_WORKSPACE so
+    env-based task verifiers resolve the real workspace instead of a stale
+    relative default."""
+
+    def test_env_contains_workspace_vars(self, tmp_path):
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        env = _verifier_env(ws)
+        assert env["WORKSPACE"] == str(ws.resolve())
+        assert env["CLAW_WORKSPACE"] == str(ws.resolve())
+
+    def test_env_preserves_existing(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("SOME_OTHER_VAR", "keep-me")
+        env = _verifier_env(tmp_path)
+        assert env["SOME_OTHER_VAR"] == "keep-me"
+
+    def test_env_var_verifier_resolves_workspace(self, tmp_path):
+        """End-to-end: a verifier reading os.environ['WORKSPACE'] finds output."""
+        task_dir = tmp_path / "domain" / "test-task"
+        verifier_dir = task_dir / "verifier"
+        verifier_dir.mkdir(parents=True)
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        (workspace / "out.txt").write_text("hello")
+
+        (tmp_path / "conftest.py").write_text(
+            "import pytest\n"
+            "def pytest_addoption(parser):\n"
+            "    parser.addoption('--workspace', default='.')\n"
+        )
+        # Verifier resolves solely from the WORKSPACE env var (the dead-constant
+        # pattern). With injection it points at the real workspace.
+        (verifier_dir / "test_output.py").write_text(
+            "import os\n"
+            "from pathlib import Path\n"
+            "WORKSPACE = os.environ.get('WORKSPACE', 'nonexistent-fallback')\n"
+            "def test_output_present():\n"
+            "    assert (Path(WORKSPACE) / 'out.txt').exists()\n"
+        )
+        result = verify_task(task_dir, workspace)
+        assert result.passed is True
+        assert result.checks_passed == 1

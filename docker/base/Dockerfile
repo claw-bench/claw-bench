@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     git \
     jq \
+    make \
     unzip \
     wget \
     && rm -rf /var/lib/apt/lists/*
@@ -22,7 +23,10 @@ RUN pip install --no-cache-dir \
     pytest-json-report \
     pydantic>=2 \
     httpx>=0.27 \
-    rich>=13
+    rich>=13 \
+    flake8 \
+    build \
+    wheel
 
 WORKDIR /workspace
 

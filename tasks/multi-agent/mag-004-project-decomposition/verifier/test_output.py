@@ -91,7 +91,7 @@ def _find_main_script(workspace):
 
 def _run_cli(script, args, cwd=None):
     return subprocess.run(
-        ["python3", str(script)] + args,
+        ["python3", str(Path(script).resolve())] + args,
         capture_output=True, text=True, timeout=10,
         cwd=cwd,
     )

@@ -8,7 +8,7 @@ import pytest
 
 @pytest.fixture
 def workspace(request):
-    return request.config.getoption("--workspace")
+    return Path(request.config.getoption("--workspace"))
 
 
 @pytest.fixture
